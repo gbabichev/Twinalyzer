@@ -119,6 +119,23 @@ enum ImageAnalyzer {
         }
     }
 
+    /// Maps a per-folder 0-1 progress onto the scan-wide range.
+    private nonisolated static func scaledProgress(
+        _ report: (@Sendable (String, Double) -> Void)?,
+        completedBefore: Int,
+        segmentTotal: Int,
+        overallTotal: Int
+    ) -> (@Sendable (String, Double) -> Void)? {
+        guard let report else { return nil }
+        let before = Double(completedBefore)
+        let segment = Double(segmentTotal)
+        let total = Double(max(overallTotal, 1))
+        return { @Sendable step, fraction in
+            let overall: Double = (before + fraction * segment) / total
+            report(step, min(1.0, overall))
+        }
+    }
+
     /// Generates and stores feature prints for every image whose cached print is missing or
     /// stale. Each new observation is archived to SQLite and released before the next.
     private nonisolated static func ensureCachedFeatures(
@@ -182,21 +199,40 @@ enum ImageAnalyzer {
             descriptorByPath.reserveCapacity(descriptors.count)
             for descriptor in descriptors { descriptorByPath[descriptor.path] = descriptor }
 
-            var results: [ImageComparisonResult] = []
+            // Resolve every folder's images first so progress can span the whole scan. Reporting
+            // each folder's own 0-100% made the bar fall back to the start for every folder.
+            var folderDescriptors: [[CachedImageDescriptor]] = []
             for dir in leafFolders {
-                if shouldCancel?() == true { break }
-
+                if shouldCancel?() == true { return [] }
                 let folderFiles = await topLevelImageFilesAsync(
                     in: dir,
                     ignoredFolderName: ignoredFolderName,
                     shouldCancel: shouldCancel
                 )
+                folderDescriptors.append(folderFiles.compactMap {
+                    descriptorByPath[$0.standardizedFileURL.path]
+                })
+            }
+            let totalComparisons = max(
+                1,
+                folderDescriptors.reduce(0) { $0 + $1.count * ($1.count - 1) / 2 }
+            )
+
+            var results: [ImageComparisonResult] = []
+            var completedComparisons = 0
+            for folder in folderDescriptors {
+                if shouldCancel?() == true { break }
+
+                let folderTotal = folder.count * (folder.count - 1) / 2
+                guard folder.count > 1 else {
+                    await Task.yield()
+                    continue
+                }
 
                 // Load only this folder's prints; a cached archive that no longer decodes is skipped.
                 var observations: [VNFeaturePrintObservation] = []
                 var paths: [String] = []
-                for url in folderFiles {
-                    guard let descriptor = descriptorByPath[url.standardizedFileURL.path] else { continue }
+                for descriptor in folder {
                     let observation = try autoreleasepool {
                         try cache.cachedFeature(for: descriptor, revision: featurePrintRevision)
                     }
@@ -206,18 +242,26 @@ enum ImageAnalyzer {
                     }
                 }
 
-                guard observations.count > 1 else {
-                    await Task.yield()
-                    continue
+                if observations.count > 1 {
+                    let completedBefore = completedComparisons
+                    let globalProgress = scaledProgress(
+                        progress,
+                        completedBefore: completedBefore,
+                        segmentTotal: folderTotal,
+                        overallTotal: totalComparisons
+                    )
+                    let folderResults = await clusterFeaturePrintsOffMainActor(
+                        observations: observations,
+                        paths: paths,
+                        threshold: threshold,
+                        progress: globalProgress
+                    )
+                    results.append(contentsOf: folderResults)
                 }
 
-                let folderResults = await clusterFeaturePrintsOffMainActor(
-                    observations: observations,
-                    paths: paths,
-                    threshold: threshold,
-                    progress: progress
-                )
-                results.append(contentsOf: folderResults)
+                // The clustering loop skips already-grouped images, so it never reports 100%.
+                completedComparisons += folderTotal
+                progress?(stepComparing, Double(completedComparisons) / Double(totalComparisons))
                 await Task.yield()
             }
             return results
@@ -585,56 +629,52 @@ enum ImageAnalyzer {
 
         if topLevelOnly {
             // Process folders separately (no cross-folder comparison in this mode).
-            var totalProcessed = 0
-            let allFiles = await getAllFilesFromExactFolders(
-                folders: folders,
-                topLevelOnly: true,
-                ignoredFolderName: ignoredFolderName,
-                shouldCancel: shouldCancel
-            )
-            let totalCount = allFiles.count
-
-            // Pre-count total comparisons across all folders for accurate progress reporting
-            var totalComparisons = 0
+            // Hash every folder first, then compare, so the two steps report one continuous
+            // progress each instead of alternating per folder.
+            var folderFiles: [[URL]] = []
             for dir in folders {
                 if shouldCancel?() == true { break }
-                let files = await topLevelImageFilesAsync(
+                folderFiles.append(await topLevelImageFilesAsync(
                     in: dir,
                     ignoredFolderName: ignoredFolderName,
                     shouldCancel: shouldCancel
-                )
-                let n = files.count
-                totalComparisons += n * (n - 1) / 2
+                ))
             }
-            var completedComparisons = 0
+            let totalCount = folderFiles.reduce(0) { $0 + $1.count }
+            let totalComparisons = folderFiles.reduce(0) { $0 + $1.count * ($1.count - 1) / 2 }
 
-            for dir in folders {
+            var folderHashes: [[(path: String, hash: UInt64)]] = []
+            var totalProcessed = 0
+            for files in folderFiles {
                 if shouldCancel?() == true { break }
-
-                let files = await topLevelImageFilesAsync(
-                    in: dir,
-                    ignoredFolderName: ignoredFolderName,
-                    shouldCancel: shouldCancel
-                )
-
-                // Compare the entire folder at once so pairs are not missed across chunks.
-                let pairs = await hashAndCompareWithProgress(
+                folderHashes.append(await computeBlockHashes(
                     files: files,
-                    maxDist: maxDist,
                     processedSoFar: totalProcessed,
                     totalCount: totalCount,
+                    cache: cache,
+                    progress: progress,
+                    shouldCancel: shouldCancel
+                ))
+                totalProcessed += files.count
+            }
+
+            var completedComparisons = 0
+            for (index, hashes) in folderHashes.enumerated() {
+                if shouldCancel?() == true { break }
+
+                // Compare the entire folder at once so pairs are not missed across chunks.
+                let pairs = await comparePairs(
+                    hashes: hashes,
+                    maxDist: maxDist,
                     totalComparisons: totalComparisons,
                     completedComparisons: completedComparisons,
-                    cache: cache,
                     progress: progress,
                     shouldCancel: shouldCancel
                 )
                 allPairs.append(contentsOf: pairs)
 
-                let n = files.count
+                let n = folderFiles[index].count
                 completedComparisons += n * (n - 1) / 2
-                totalProcessed += files.count
-
                 await Task.yield()
             }
         } else {
@@ -648,14 +688,19 @@ enum ImageAnalyzer {
 
             let totalComparisons = allFiles.count * (allFiles.count - 1) / 2
 
-            let pairs = await hashAndCompareWithProgress(
+            let hashes = await computeBlockHashes(
                 files: allFiles,
-                maxDist: maxDist,
                 processedSoFar: 0,
                 totalCount: allFiles.count,
+                cache: cache,
+                progress: progress,
+                shouldCancel: shouldCancel
+            )
+            let pairs = await comparePairs(
+                hashes: hashes,
+                maxDist: maxDist,
                 totalComparisons: totalComparisons,
                 completedComparisons: 0,
-                cache: cache,
                 progress: progress,
                 shouldCancel: shouldCancel
             )
@@ -756,22 +801,17 @@ enum ImageAnalyzer {
         }
     }
 
-    /// Enhanced hash comparison with proper progress reporting and cooperative cancellation
-    /// ENHANCED: Added Task.yield() in O(n²) loop to prevent beachballing
-    private nonisolated static func hashAndCompareWithProgress(
+    /// Computes (or loads from the cache) the block hash of every file.
+    private nonisolated static func computeBlockHashes(
         files: [URL],
-        maxDist: Int,
         processedSoFar: Int,
         totalCount: Int,
-        totalComparisons: Int,
-        completedComparisons: Int,
         cache: EnhancedScanCache?,
         progress: (@Sendable (String, Double) -> Void)?,
         shouldCancel: (@Sendable () -> Bool)?
-    ) async -> [TableRow] {
+    ) async -> [(path: String, hash: UInt64)] {
         var hashes: [(path: String, hash: UInt64)] = []
 
-        // Generate perceptual hash for each image WITH PROGRESS REPORTING
         for (index, file) in files.enumerated() {
             if shouldCancel?() == true { break }
 
@@ -788,15 +828,23 @@ enum ImageAnalyzer {
                 if let cache, let descriptor { try? cache.storeBlockHash(hash, for: descriptor) }
             }
 
-            // Report progress for each image processed
             reportStepProgress(stepName: stepHashing, current: processedSoFar + index + 1, total: totalCount, callback: progress)
         }
+        return hashes
+    }
 
-        // ENHANCED: Compare all pairs with cooperative cancellation
-        // FIXED: Collect pair data first, then create TableRows on MainActor
+    /// Compares every pair of hashes with cooperative cancellation. Progress is reported
+    /// against the scan-wide comparison total.
+    private nonisolated static func comparePairs(
+        hashes: [(path: String, hash: UInt64)],
+        maxDist: Int,
+        totalComparisons: Int,
+        completedComparisons: Int,
+        progress: (@Sendable (String, Double) -> Void)?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) async -> [TableRow] {
         var pairData: [(reference: String, similar: String, percent: Double)] = []
         var comparisonCount = 0
-        //_ = hashes.count * (hashes.count - 1) / 2
 
         for i in 0..<hashes.count {
             if shouldCancel?() == true { break }
@@ -808,37 +856,20 @@ enum ImageAnalyzer {
                 comparisonCount += 1
                 if comparisonCount % 250 == 0 {
                     await Task.yield()
-
-                    // Report progress during comparison phase
                     reportStepProgress(stepName: stepComparing, current: completedComparisons + comparisonCount, total: max(totalComparisons, 1), callback: progress)
                 }
 
                 let distance = hammingDistance(hashes[i].hash, hashes[j].hash)
                 if distance <= maxDist {
                     let similarity = 1.0 - (Double(distance) / 64.0)
-                    let refPath = hashes[i].path
-                    let simPath = hashes[j].path
-
-                    pairData.append((reference: refPath, similar: simPath, percent: similarity))
+                    pairData.append((reference: hashes[i].path, similar: hashes[j].path, percent: similarity))
                 }
             }
         }
 
-        // Create TableRows on MainActor - FIXED
-        let pairs = await MainActor.run {
-            pairData.map { data in
-                TableRow(
-                    reference: data.reference,
-                    similar: data.similar,
-                    percent: data.percent
-                )
-            }
+        return await MainActor.run {
+            pairData.map { TableRow(reference: $0.reference, similar: $0.similar, percent: $0.percent) }
         }
-
-        // Cleanup hashes array
-        hashes.removeAll(keepingCapacity: false)
-
-        return pairs
     }
 
     /// Groups flat pairs into hierarchical results structure for UI display
