@@ -720,6 +720,15 @@ struct MatchedFolderDeletionSheet: View {
                 //.buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .help("Open both folders in Finder")
+
+                Button {
+                    vm.markRowsAsKnownOK([row.id])
+                } label: {
+                    Label("Not a Match", systemImage: "checkmark.circle")
+                }
+                .controlSize(.small)
+                .help("Mark this pair as OK so it won't be flagged again")
+                .disabled(vm.isAnyOperationRunning)
             }
             .frame(maxWidth: .infinity)
         }
@@ -801,6 +810,14 @@ struct MatchedFolderDeletionSheet: View {
                     .font(.system(.body, design: .monospaced))
             }
             .width(80)
+        }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if !ids.isEmpty {
+                Button(ids.count > 1 ? "Mark \(ids.count) Pairs as Not a Match" : "Mark as Not a Match") {
+                    vm.markRowsAsKnownOK(ids)
+                }
+                .disabled(vm.isAnyOperationRunning)
+            }
         }
         .navigationTitle("Twinalyzer")
         .focused($isTableFocused)
@@ -909,6 +926,8 @@ struct SettingsPanelPopover: View {
     @State private var localSimilarity: Double = 0.8
     @State private var similarityDebounce: DispatchWorkItem?
     @State private var enhancedScanCacheSize: Int64?
+    @State private var knownOKCount = 0
+    @State private var showClearKnownOKConfirmation = false
     @State private var showResetDatabaseConfirmation = false
     @State private var resetDatabaseError: String?
     @State private var isResettingDatabase = false
@@ -1100,6 +1119,31 @@ struct SettingsPanelPopover: View {
                 .buttonStyle(.bordered)
                 .disabled(vm.isAnyOperationRunning || isResettingDatabase || (enhancedScanCacheSize ?? 0) == 0)
                 .help("Delete all cached Enhanced Scan features and completed comparisons")
+
+                Divider().padding(.vertical, 4)
+
+                HStack {
+                    Text("Known OK Pairs")
+                        .bold()
+                    Spacer()
+                    Text("\(knownOKCount)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                Text("Pairs you marked as not a match. They won't be flagged again unless an image changes. Stored in this database, so Reset Database clears them too.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button(role: .destructive) {
+                    showClearKnownOKConfirmation = true
+                } label: {
+                    Label("Clear Known OK Pairs", systemImage: "arrow.uturn.backward")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(vm.isAnyOperationRunning || knownOKCount == 0)
             }
 
         }
@@ -1118,7 +1162,19 @@ struct SettingsPanelPopover: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Cached Vision features and completed scan results will be deleted. Your original images will not be affected.")
+            Text("Cached Vision features, completed scan results and all Known OK pairs will be deleted. Your original images will not be affected.")
+        }
+        .confirmationDialog(
+            "Clear Known OK Pairs?",
+            isPresented: $showClearKnownOKConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Known OK Pairs", role: .destructive) {
+                clearKnownOKPairs()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Pairs you marked as not a match will be flagged again in future scans.")
         }
         .alert(
             "Could Not Reset Database",
@@ -1167,6 +1223,20 @@ struct SettingsPanelPopover: View {
         }.value
         guard !Task.isCancelled else { return }
         enhancedScanCacheSize = size
+        let count = await Task.detached(priority: .utility) {
+            (try? EnhancedScanCache.countKnownPairs()) ?? 0
+        }.value
+        knownOKCount = count
+    }
+
+    private func clearKnownOKPairs() {
+        guard !vm.isAnyOperationRunning else { return }
+        Task {
+            await Task.detached(priority: .utility) {
+                try? EnhancedScanCache.clearAllKnownPairs()
+            }.value
+            await refreshCacheSize()
+        }
     }
 
     private func resetDatabase() {

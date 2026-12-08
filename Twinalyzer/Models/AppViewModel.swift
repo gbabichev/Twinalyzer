@@ -302,8 +302,49 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// Marks the given table rows as known-OK pairs so they no longer flag in future scans,
+    /// and removes them from the current results.
+    func markRowsAsKnownOK(_ rowIDs: Set<String>) {
+        guard !rowIDs.isEmpty, !isAnyOperationRunning else { return }
+        let rows = tableRows.filter { rowIDs.contains($0.id) }
+        guard !rows.isEmpty else { return }
+        let pairs = rows.map { ($0.reference, $0.similar) }
+
+        Task { [self] in
+            let error = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    try EnhancedScanCache.markKnownOKPairs(pairs)
+                    return nil
+                } catch {
+                    return String(describing: error)
+                }
+            }.value
+            if let error {
+                print("Failed to save known OK pairs: \(error)")
+                return
+            }
+
+            let keys = Set(pairs.map { EnhancedScanCache.pairKey($0.0, $0.1) })
+            pendingReferenceDeletionSelection = nil
+            selectedReferencesForDeletion.subtract(rowIDs)
+            selectedMatchesForDeletion.subtract(rowIDs)
+            comparisonResults = comparisonResults.compactMap { result in
+                let kept = result.similars.filter {
+                    !keys.contains(EnhancedScanCache.pairKey(result.reference, $0.path))
+                }
+                guard kept.contains(where: { $0.path != result.reference }) else { return nil }
+                return kept.count == result.similars.count
+                    ? result
+                    : ImageComparisonResult(reference: result.reference, similars: kept)
+            }
+        }
+    }
+
     private func removeDeletedFilesFromResults(_ paths: Set<String>) {
         guard !paths.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            try? EnhancedScanCache.forgetKnownPairs(involving: paths)
+        }
 
         comparisonResults = comparisonResults.compactMap { result in
             guard !paths.contains(result.reference) else { return nil }
@@ -644,10 +685,13 @@ final class AppViewModel: ObservableObject {
         }
         
         analysisTask = Task {
-            let results: [ImageComparisonResult]
+            // The analyzers poll `shouldCancel` from detached tasks, where `Task.isCancelled`
+            // would not reflect this task, so cancellation is relayed through a flag.
+            let cancelFlag = AnalysisCancelFlag()
+            let rawResults: [ImageComparisonResult]
             switch selectedAnalysisMode {
             case .deepFeature:
-                results = await withTaskCancellationHandler {
+                rawResults = await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
                         ImageAnalyzer.analyzeWithDeepFeatures(
                             inFolders: leafFolders,
@@ -656,13 +700,13 @@ final class AppViewModel: ObservableObject {
                             ignoredFolderName: ignoredFolder,
                             progress: progressWrapper,
                             reuseStatus: reuseStatusWrapper,
-                            shouldCancel: { Task.isCancelled },
+                            shouldCancel: { cancelFlag.isCancelled },
                             completion: { results in continuation.resume(returning: results) }
                         )
                     }
-                } onCancel: {}
+                } onCancel: { cancelFlag.cancel() }
             case .perceptualHash:
-                results = await withTaskCancellationHandler {
+                rawResults = await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
                         ImageAnalyzer.analyzeWithPerceptualHash(
                             inFolders: leafFolders,
@@ -670,13 +714,18 @@ final class AppViewModel: ObservableObject {
                             topLevelOnly: topOnly,
                             ignoredFolderName: ignoredFolder,
                             progress: progressWrapper,
-                            shouldCancel: { Task.isCancelled },
+                            shouldCancel: { cancelFlag.isCancelled },
                             completion: { results in continuation.resume(returning: results) }
                         )
                     }
-                } onCancel: {}
+                } onCancel: { cancelFlag.cancel() }
             }
             
+            // Drop pairs the user previously marked as known OK (stored in the scan cache).
+            let results = await Task.detached(priority: .userInitiated) {
+                EnhancedScanCache.filteringKnownOK(rawResults)
+            }.value
+
             // Process results off the main thread first to avoid blocking UI
             let tableRowsData = await Task.detached(priority: .userInitiated) {
                 // Build TableRow objects off the main thread
@@ -1374,5 +1423,20 @@ final class AppViewModel: ObservableObject {
             NSApp.dockTile.badgeLabel = nil
             NSApp.dockTile.display()
         }
+    }
+}
+
+/// Thread-safe cancellation signal shared between a task and the detached work it starts.
+private nonisolated final class AnalysisCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
     }
 }

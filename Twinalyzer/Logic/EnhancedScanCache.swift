@@ -111,7 +111,10 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
         }
     }
 
-    init(databaseURL providedDatabaseURL: URL? = nil) throws {
+    /// - Parameter cleanUpIncompleteScans: Deletes unfinished scans left by a crash. Only the
+    ///   instance that owns a running scan may do this; short-lived instances (such as the
+    ///   known-pairs store) must pass `false` or they would wipe a scan in progress.
+    init(databaseURL providedDatabaseURL: URL? = nil, cleanUpIncompleteScans: Bool = true) throws {
         let fileManager = FileManager.default
         let databaseURL: URL
         if let providedDatabaseURL {
@@ -140,7 +143,9 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
         try execute("PRAGMA foreign_keys=ON")
         try execute("PRAGMA temp_store=FILE")
         try createSchema()
-        try execute("DELETE FROM scans WHERE completed = 0")
+        if cleanUpIncompleteScans {
+            try execute("DELETE FROM scans WHERE completed = 0")
+        }
     }
 
     deinit {
@@ -523,6 +528,165 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
         }
     }
 
+    // MARK: - Known OK pairs
+    //
+    // Pairs the user has marked as "not a match". They live in this database so resetting the
+    // cache also forgets them. Matches stay raw in `matches`; known pairs are filtered afterwards.
+
+    struct KnownPair: Sendable {
+        let pathA: String
+        let pathB: String
+        let versionA: String
+        let versionB: String
+    }
+
+    /// Canonical (sorted) key for a pair of paths.
+    nonisolated static func pairKey(_ first: String, _ second: String) -> String {
+        first <= second ? "\(first)\u{1f}\(second)" : "\(second)\u{1f}\(first)"
+    }
+
+    /// Stores pairs as known OK, stamping each file's current version. Pairs where either file
+    /// can no longer be read are skipped.
+    func markKnownOK(_ pairs: [(String, String)]) throws {
+        guard !pairs.isEmpty else { return }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let statement = try prepare("""
+                INSERT OR REPLACE INTO known_pairs(path_a, path_b, version_a, version_b, created_at)
+                VALUES(?, ?, ?, ?, ?)
+                """)
+            defer { sqlite3_finalize(statement) }
+            for (first, second) in pairs {
+                let (a, b) = first <= second ? (first, second) : (second, first)
+                guard let da = CachedImageDescriptor(url: URL(fileURLWithPath: a)),
+                      let db = CachedImageDescriptor(url: URL(fileURLWithPath: b)) else { continue }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                bind(a, to: 1, in: statement)
+                bind(b, to: 2, in: statement)
+                bind(da.versionKey, to: 3, in: statement)
+                bind(db.versionKey, to: 4, in: statement)
+                sqlite3_bind_double(statement, 5, Date().timeIntervalSince1970)
+                try stepDone(statement)
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func loadKnownPairs() throws -> [KnownPair] {
+        let statement = try prepare("SELECT path_a, path_b, version_a, version_b FROM known_pairs")
+        defer { sqlite3_finalize(statement) }
+        var pairs: [KnownPair] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let a = sqlite3_column_text(statement, 0),
+                  let b = sqlite3_column_text(statement, 1),
+                  let va = sqlite3_column_text(statement, 2),
+                  let vb = sqlite3_column_text(statement, 3) else { continue }
+            pairs.append(KnownPair(
+                pathA: String(cString: a), pathB: String(cString: b),
+                versionA: String(cString: va), versionB: String(cString: vb)
+            ))
+        }
+        return pairs
+    }
+
+    func knownPairCount() throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM known_pairs")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    func removeKnownPairs(involving paths: Set<String>) throws {
+        guard !paths.isEmpty else { return }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let statement = try prepare("DELETE FROM known_pairs WHERE path_a = ? OR path_b = ?")
+            defer { sqlite3_finalize(statement) }
+            for path in paths {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                bind(path, to: 1, in: statement)
+                bind(path, to: 2, in: statement)
+                try stepDone(statement)
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func clearKnownPairs() throws {
+        try execute("DELETE FROM known_pairs")
+    }
+
+    /// Short-lived access that never touches in-progress scans.
+    private static func withStore<T>(_ body: (EnhancedScanCache) throws -> T) throws -> T {
+        try body(EnhancedScanCache(cleanUpIncompleteScans: false))
+    }
+
+    static func markKnownOKPairs(_ pairs: [(String, String)]) throws {
+        try withStore { try $0.markKnownOK(pairs) }
+    }
+
+    static func countKnownPairs() throws -> Int {
+        // Don't create a database just to report zero.
+        guard FileManager.default.fileExists(atPath: try databaseURL().path) else { return 0 }
+        return try withStore { try $0.knownPairCount() }
+    }
+
+    static func clearAllKnownPairs() throws {
+        guard FileManager.default.fileExists(atPath: try databaseURL().path) else { return }
+        try withStore { try $0.clearKnownPairs() }
+    }
+
+    static func forgetKnownPairs(involving paths: Set<String>) throws {
+        guard FileManager.default.fileExists(atPath: try databaseURL().path) else { return }
+        try withStore { try $0.removeKnownPairs(involving: paths) }
+    }
+
+    /// Removes results the user already marked as OK. A mark lapses if either file changed
+    /// (size or modification time) since it was made.
+    static func filteringKnownOK(_ results: [ImageComparisonResult]) -> [ImageComparisonResult] {
+        guard !results.isEmpty,
+              let url = try? databaseURL(),
+              FileManager.default.fileExists(atPath: url.path),
+              let known = try? withStore({ try $0.loadKnownPairs() }),
+              !known.isEmpty else { return results }
+
+        var knownByKey: [String: KnownPair] = [:]
+        knownByKey.reserveCapacity(known.count)
+        for pair in known { knownByKey[pairKey(pair.pathA, pair.pathB)] = pair }
+
+        var versionCache: [String: String?] = [:]
+        func version(_ path: String) -> String? {
+            if let cached = versionCache[path] { return cached }
+            let value = CachedImageDescriptor(url: URL(fileURLWithPath: path))?.versionKey
+            versionCache[path] = value
+            return value
+        }
+
+        func isKnownOK(_ first: String, _ second: String) -> Bool {
+            guard let pair = knownByKey[pairKey(first, second)] else { return false }
+            let (vFirst, vSecond) = first <= second
+                ? (version(first), version(second))
+                : (version(second), version(first))
+            return vFirst == pair.versionA && vSecond == pair.versionB
+        }
+
+        return results.compactMap { result in
+            let kept = result.similars.filter { !isKnownOK(result.reference, $0.path) }
+            guard kept.contains(where: { $0.path != result.reference }) else { return nil }
+            return kept.count == result.similars.count
+                ? result
+                : ImageComparisonResult(reference: result.reference, similars: kept)
+        }
+    }
+
     // MARK: - SQLite plumbing
 
     private func createSchema() throws {
@@ -577,6 +741,19 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
             CREATE INDEX IF NOT EXISTS matches_similarity
             ON matches(scan_id, similarity DESC)
             """)
+        // User data, not disposable cache content: never drop or rebuild this table in a
+        // migration. Deleting the whole database file intentionally clears it.
+        try execute("""
+            CREATE TABLE IF NOT EXISTS known_pairs(
+                path_a TEXT NOT NULL,
+                path_b TEXT NOT NULL,
+                version_a TEXT NOT NULL,
+                version_b TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(path_a, path_b)
+            ) WITHOUT ROWID
+            """)
+        try execute("CREATE INDEX IF NOT EXISTS known_pairs_b ON known_pairs(path_b)")
     }
 
     private func removeFeature(atPath path: String) throws {

@@ -160,11 +160,9 @@ struct ContentView: View {
         }
     }
 
-    var body: some View {
-        contentWithTutorial
-        .frame(minWidth: 1200, minHeight: 600)
-        .toolbarBackground(.hidden, for: .windowToolbar)
-        .toolbar {
+    // MARK: - Toolbar
+    @ToolbarContentBuilder
+    private var mainToolbar: some ToolbarContent {
             // LEFT: Open (folder picker), Reset (clear UI), Settings (popover)
             ToolbarItemGroup(placement: .navigation) {
                 Button {
@@ -278,7 +276,13 @@ struct ContentView: View {
                     }
                 }
             }
-        }
+    }
+    
+    var body: some View {
+        contentWithTutorial
+        .frame(minWidth: 1200, minHeight: 600)
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .toolbar { mainToolbar }
         // MARK: - Keyboard Shortcuts
         // MARK: - Keyboard Shortcuts - Fixed to respect popover state
         .onKeyPress(.leftArrow) {
