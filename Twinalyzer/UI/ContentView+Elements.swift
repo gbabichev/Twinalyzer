@@ -1095,7 +1095,7 @@ struct SettingsPanelPopover: View {
                     }
                 }
 
-                Text("Stores Vision features and completed comparisons so unchanged images can be reused.")
+                Text("Stores Vision features, Basic Scan hashes and completed comparisons so unchanged images can be reused.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

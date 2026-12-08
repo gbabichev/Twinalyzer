@@ -102,66 +102,128 @@ enum ImageAnalyzer {
                 return
             }
 
-            var results: [ImageComparisonResult] = []
-            let totalCount = allFiles.count
+            // Folder-local scans share the same persistent feature cache as cross-folder
+            // scans, so switching modes never re-hashes unchanged images.
+            let results = await analyzeFolderLocalWithPersistentCache(
+                files: allFiles,
+                leafFolders: leafFolders,
+                threshold: similarityThreshold,
+                ignoredFolderName: ignoredFolderName,
+                progress: progress,
+                shouldCancel: shouldCancel
+            )
+            await MainActor.run {
+                progress?(stepComparing, 1.0)
+                completion(shouldCancel?() == true ? [] : results)
+            }
+        }
+    }
 
-            // STEP 1: Hash ALL images (smooth 0→100%)
-            var observations: [VNFeaturePrintObservation] = []
-            var paths: [String] = []
-            observations.reserveCapacity(allFiles.count)
-            paths.reserveCapacity(allFiles.count)
-
-            for (index, url) in allFiles.enumerated() {
-                if shouldCancel?() == true { break }
-                if index % 10 == 0 { await Task.yield() }
-
-                let observation = await extractFeature(from: url)
-                if let observation = observation {
-                    observations.append(observation)
-                    paths.append(url.path)
+    /// Generates and stores feature prints for every image whose cached print is missing or
+    /// stale. Each new observation is archived to SQLite and released before the next.
+    private nonisolated static func ensureCachedFeatures(
+        _ descriptors: [CachedImageDescriptor],
+        cache: EnhancedScanCache,
+        progress: (@Sendable (String, Double) -> Void)?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) async throws {
+        for (index, descriptor) in descriptors.enumerated() {
+            if shouldCancel?() == true { return }
+            let isCached = try cache.hasCachedFeature(
+                for: descriptor,
+                revision: featurePrintRevision
+            )
+            if !isCached {
+                let url = URL(fileURLWithPath: descriptor.path)
+                if let observation = await extractFeature(from: url) {
+                    try cache.storeFeature(
+                        observation,
+                        for: descriptor,
+                        revision: featurePrintRevision
+                    )
                 }
-
-                reportStepProgress(stepName: stepHashing, current: index + 1, total: totalCount, callback: progress)
             }
+            reportStepProgress(
+                stepName: stepHashing,
+                current: index + 1,
+                total: descriptors.count,
+                callback: progress
+            )
+            if index % 25 == 0 { await Task.yield() }
+        }
+    }
 
-            guard !Task.isCancelled, !observations.isEmpty else {
-                await MainActor.run { completion([]) }
-                return
-            }
+    /// Clusters similar images within each folder, reading feature prints from the cache.
+    private nonisolated static func analyzeFolderLocalWithPersistentCache(
+        files: [URL],
+        leafFolders: [URL],
+        threshold: Double,
+        ignoredFolderName: String,
+        progress: (@Sendable (String, Double) -> Void)?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) async -> [ImageComparisonResult] {
+        guard !files.isEmpty, shouldCancel?() != true else { return [] }
 
-            // STEP 2: Per-folder clustering
+        do {
+            // This path never writes scans, so it must not clean up another scan's data.
+            let cache = try EnhancedScanCache(cleanUpIncompleteScans: false)
+            let descriptors = files.compactMap(CachedImageDescriptor.init(url:))
+            guard !descriptors.isEmpty else { return [] }
+
+            try await ensureCachedFeatures(
+                descriptors,
+                cache: cache,
+                progress: progress,
+                shouldCancel: shouldCancel
+            )
+            if shouldCancel?() == true { return [] }
+
+            var descriptorByPath: [String: CachedImageDescriptor] = [:]
+            descriptorByPath.reserveCapacity(descriptors.count)
+            for descriptor in descriptors { descriptorByPath[descriptor.path] = descriptor }
+
+            var results: [ImageComparisonResult] = []
             for dir in leafFolders {
                 if shouldCancel?() == true { break }
 
-                let files = await topLevelImageFilesAsync(
+                let folderFiles = await topLevelImageFilesAsync(
                     in: dir,
                     ignoredFolderName: ignoredFolderName,
                     shouldCancel: shouldCancel
                 )
-                let fileSet = Set(files.map { $0.path })
 
-                let dirObs = zip(observations, paths).filter { _, p in fileSet.contains(p) }
-                guard dirObs.count > 1 else {
+                // Load only this folder's prints; a cached archive that no longer decodes is skipped.
+                var observations: [VNFeaturePrintObservation] = []
+                var paths: [String] = []
+                for url in folderFiles {
+                    guard let descriptor = descriptorByPath[url.standardizedFileURL.path] else { continue }
+                    let observation = try autoreleasepool {
+                        try cache.cachedFeature(for: descriptor, revision: featurePrintRevision)
+                    }
+                    if let observation {
+                        observations.append(observation)
+                        paths.append(descriptor.path)
+                    }
+                }
+
+                guard observations.count > 1 else {
                     await Task.yield()
                     continue
                 }
 
-                let obs = dirObs.map { $0.0 }
-                let obsPaths = dirObs.map { $0.1 }
-
                 let folderResults = await clusterFeaturePrintsOffMainActor(
-                    observations: obs, paths: obsPaths,
-                    threshold: similarityThreshold,
+                    observations: observations,
+                    paths: paths,
+                    threshold: threshold,
                     progress: progress
                 )
                 results.append(contentsOf: folderResults)
                 await Task.yield()
             }
-
-            await MainActor.run {
-                progress?(stepComparing, 1.0)
-                completion(shouldCancel?() == true ? [] : results)
-            }
+            return results
+        } catch {
+            print("Folder-local scan cache failed: \(error)")
+            return []
         }
     }
 
@@ -181,39 +243,14 @@ enum ImageAnalyzer {
             let descriptors = files.compactMap(CachedImageDescriptor.init(url:)).sorted { $0.path < $1.path }
             guard !descriptors.isEmpty else { return [] }
 
-            // Generate only missing or invalidated feature prints. Each new observation is
-            // securely archived to SQLite and released before the next iteration.
-            for (index, descriptor) in descriptors.enumerated() {
-                if shouldCancel?() == true { return [] }
-                let isCached = try cache.hasCachedFeature(
-                    for: descriptor,
-                    revision: featurePrintRevision
-                )
-                if !isCached {
-                    let url = URL(fileURLWithPath: descriptor.path)
-                    guard let observation = await extractFeature(from: url) else {
-                        reportStepProgress(
-                            stepName: stepHashing,
-                            current: index + 1,
-                            total: descriptors.count,
-                            callback: progress
-                        )
-                        continue
-                    }
-                    try cache.storeFeature(
-                        observation,
-                        for: descriptor,
-                        revision: featurePrintRevision
-                    )
-                }
-                reportStepProgress(
-                    stepName: stepHashing,
-                    current: index + 1,
-                    total: descriptors.count,
-                    callback: progress
-                )
-                if index % 25 == 0 { await Task.yield() }
-            }
+            // Generate only missing or invalidated feature prints.
+            try await ensureCachedFeatures(
+                descriptors,
+                cache: cache,
+                progress: progress,
+                shouldCancel: shouldCancel
+            )
+            if shouldCancel?() == true { return [] }
 
             // Exclude files whose Vision request failed. A cache lookup also validates that an
             // archive can still be decoded by the current framework.
@@ -541,6 +578,9 @@ enum ImageAnalyzer {
 
         guard shouldCancel?() != true else { return [] }
 
+        // Cached hashes skip re-decoding unchanged images. If the cache can't open, hash as before.
+        let cache = try? EnhancedScanCache(cleanUpIncompleteScans: false)
+
         var allPairs: [TableRow] = []
 
         if topLevelOnly {
@@ -585,6 +625,7 @@ enum ImageAnalyzer {
                     totalCount: totalCount,
                     totalComparisons: totalComparisons,
                     completedComparisons: completedComparisons,
+                    cache: cache,
                     progress: progress,
                     shouldCancel: shouldCancel
                 )
@@ -614,6 +655,7 @@ enum ImageAnalyzer {
                 totalCount: allFiles.count,
                 totalComparisons: totalComparisons,
                 completedComparisons: 0,
+                cache: cache,
                 progress: progress,
                 shouldCancel: shouldCancel
             )
@@ -723,6 +765,7 @@ enum ImageAnalyzer {
         totalCount: Int,
         totalComparisons: Int,
         completedComparisons: Int,
+        cache: EnhancedScanCache?,
         progress: (@Sendable (String, Double) -> Void)?,
         shouldCancel: (@Sendable () -> Bool)?
     ) async -> [TableRow] {
@@ -737,8 +780,12 @@ enum ImageAnalyzer {
                 await Task.yield()
             }
 
-            if let hash = await blockHash(for: file) {
+            let descriptor = cache == nil ? nil : CachedImageDescriptor(url: file)
+            if let cache, let descriptor, let cached = try? cache.cachedBlockHash(for: descriptor) {
+                hashes.append((path: file.path, hash: cached))
+            } else if let hash = await blockHash(for: file) {
                 hashes.append((path: file.path, hash: hash))
+                if let cache, let descriptor { try? cache.storeBlockHash(hash, for: descriptor) }
             }
 
             // Report progress for each image processed

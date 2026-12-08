@@ -528,6 +528,35 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
         }
     }
 
+    // MARK: - Basic Scan block hashes
+
+    func cachedBlockHash(for descriptor: CachedImageDescriptor) throws -> UInt64? {
+        let statement = try prepare("""
+            SELECT hash FROM block_hashes
+            WHERE path = ? AND file_size = ? AND modification_time_bits = ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(descriptor.path, to: 1, in: statement)
+        sqlite3_bind_int64(statement, 2, descriptor.fileSize)
+        sqlite3_bind_int64(statement, 3, descriptor.modificationTimeBits)
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return UInt64(bitPattern: sqlite3_column_int64(statement, 0))
+    }
+
+    func storeBlockHash(_ hash: UInt64, for descriptor: CachedImageDescriptor) throws {
+        let statement = try prepare("""
+            INSERT OR REPLACE INTO block_hashes(path, file_size, modification_time_bits, hash, updated_at)
+            VALUES(?, ?, ?, ?, ?)
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(descriptor.path, to: 1, in: statement)
+        sqlite3_bind_int64(statement, 2, descriptor.fileSize)
+        sqlite3_bind_int64(statement, 3, descriptor.modificationTimeBits)
+        sqlite3_bind_int64(statement, 4, Int64(bitPattern: hash))
+        sqlite3_bind_double(statement, 5, Date().timeIntervalSince1970)
+        try stepDone(statement)
+    }
+
     // MARK: - Known OK pairs
     //
     // Pairs the user has marked as "not a match". They live in this database so resetting the
@@ -740,6 +769,15 @@ nonisolated final class EnhancedScanCache: @unchecked Sendable {
         try execute("""
             CREATE INDEX IF NOT EXISTS matches_similarity
             ON matches(scan_id, similarity DESC)
+            """)
+        try execute("""
+            CREATE TABLE IF NOT EXISTS block_hashes(
+                path TEXT PRIMARY KEY,
+                file_size INTEGER NOT NULL,
+                modification_time_bits INTEGER NOT NULL,
+                hash INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            ) WITHOUT ROWID
             """)
         // User data, not disposable cache content: never drop or rebuild this table in a
         // migration. Deleting the whole database file intentionally clears it.
