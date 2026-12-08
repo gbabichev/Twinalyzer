@@ -33,7 +33,9 @@ final class AppViewModel: ObservableObject {
     private nonisolated static let progressUpdateThrottle = 0.1
     
     // MARK: - Core Published State
-    @Published var selectedParentFolders: [URL] = []
+    @Published var selectedParentFolders: [URL] = [] {
+        didSet { refreshMatchedFolderDeletionOptions() }
+    }
     @Published var excludedLeafFolders: Set<URL> = []
     @Published var discoveredLeafFolders: [URL] = []
     @Published var totalImageCount: Int = 0
@@ -67,22 +69,24 @@ final class AppViewModel: ObservableObject {
     @Published var folderDisplayNamesStatic: [String: String] = [:]
     
     // Ordered cross-folder pairs following table reference→match direction
-    struct OrderedFolderPair: Identifiable, Hashable {
+    nonisolated struct OrderedFolderPair: Identifiable, Hashable, Sendable {
         let id = UUID()
         let reference: String
         let match: String
         let count: Int
     }
-    @Published var orderedCrossFolderPairsStatic: [OrderedFolderPair] = []
+    @Published var orderedCrossFolderPairsStatic: [OrderedFolderPair] = [] {
+        didSet { refreshMatchedFolderDeletionOptions() }
+    }
 
-    struct MatchedFolderDeletionCandidate: Identifiable, Hashable {
+    nonisolated struct MatchedFolderDeletionCandidate: Identifiable, Hashable, Sendable {
         var id: String { path }
         let path: String
         let relativePath: String
         let matchCount: Int
     }
 
-    struct MatchedFolderDeletionParentOption: Identifiable, Hashable {
+    nonisolated struct MatchedFolderDeletionParentOption: Identifiable, Hashable, Sendable {
         var id: String { path }
         let path: String
         let displayName: String
@@ -466,8 +470,7 @@ final class AppViewModel: ObservableObject {
             let ignored = self.ignoredFolderName
                 .lowercased()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let freshlyDiscovered: [URL] = await Task.detached(priority: .userInitiated) { [weak self] in
-                guard let self else { return [] }
+            let freshlyDiscovered: [URL] = await Task.detached(priority: .userInitiated) {
                 var out: [URL] = []
                 for p in parentsStd {
                     if Task.isCancelled { break }
@@ -1078,33 +1081,62 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    var matchedFolderDeletionParentOptions: [MatchedFolderDeletionParentOption] {
+    /// Cached so views can read it freely. Rebuilt off the main thread whenever the folder
+    /// pairs or selected parents change.
+    @Published private(set) var matchedFolderDeletionParentOptions: [MatchedFolderDeletionParentOption] = []
+    private var matchedFolderOptionsTask: Task<Void, Never>?
+
+    private func refreshMatchedFolderDeletionOptions() {
+        matchedFolderOptionsTask?.cancel()
+        let pairs = orderedCrossFolderPairsStatic
+        let parents = selectedParentFolders
+        guard !pairs.isEmpty, !parents.isEmpty else {
+            matchedFolderOptionsTask = nil
+            if !matchedFolderDeletionParentOptions.isEmpty { matchedFolderDeletionParentOptions = [] }
+            return
+        }
+
+        matchedFolderOptionsTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let options = Self.computeMatchedFolderDeletionOptions(pairs: pairs, parents: parents)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                self.matchedFolderDeletionParentOptions = options
+            }
+        }
+    }
+
+    private nonisolated static func computeMatchedFolderDeletionOptions(
+        pairs: [OrderedFolderPair],
+        parents: [URL]
+    ) -> [MatchedFolderDeletionParentOption] {
+        // Resolve each path's components once instead of once per parent per pair.
+        func components(_ path: String) -> [String] {
+            URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.pathComponents
+        }
+        let resolvedPairs = pairs.map { (pair: $0, reference: components($0.reference), match: components($0.match)) }
+
         var seenRoots = Set<String>()
-        return selectedParentFolders.compactMap { parentURL in
+        return parents.compactMap { parentURL -> MatchedFolderDeletionParentOption? in
             let parent = parentURL.standardizedFileURL
             guard seenRoots.insert(parent.path).inserted else { return nil }
+            let parentComponents = parent.pathComponents
 
             var externalCounts: [String: Int] = [:]
             var internalCounts: [String: Int] = [:]
-            for pair in orderedCrossFolderPairsStatic {
-                let referenceInside = isDescendant(
-                    URL(fileURLWithPath: pair.reference, isDirectory: true),
-                    of: parent
-                )
-                let matchInside = isDescendant(
-                    URL(fileURLWithPath: pair.match, isDirectory: true),
-                    of: parent
-                )
+            for item in resolvedPairs {
+                let referenceInside = item.reference.starts(with: parentComponents)
+                let matchInside = item.match.starts(with: parentComponents)
 
                 if referenceInside != matchInside {
                     // Preserve the existing cross-parent behavior: delete the endpoint
                     // under the parent selected in the sheet.
-                    let candidatePath = referenceInside ? pair.reference : pair.match
-                    externalCounts[candidatePath, default: 0] += pair.count
+                    let candidatePath = referenceInside ? item.pair.reference : item.pair.match
+                    externalCounts[candidatePath, default: 0] += item.pair.count
                 } else if referenceInside && matchInside {
                     // If every relationship is within this parent, preserve the
                     // reference folder and offer the match folder for deletion.
-                    internalCounts[pair.match, default: 0] += pair.count
+                    internalCounts[item.pair.match, default: 0] += item.pair.count
                 }
             }
 
@@ -1185,7 +1217,7 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func relativePath(_ path: String, under parentPath: String) -> String {
+    private nonisolated static func relativePath(_ path: String, under parentPath: String) -> String {
         let pathComponents = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
         let parentComponents = URL(fileURLWithPath: parentPath).standardizedFileURL.pathComponents
         guard pathComponents.starts(with: parentComponents) else { return path }
