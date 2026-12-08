@@ -536,7 +536,7 @@ struct MatchedFolderDeletionSheet: View {
     var previewPanel: some View {
         GeometryReader { geometry in
             VStack {
-                if let row = selectedRow, !vm.tableRows.isEmpty {
+                if let row = selectedRow, !vm.activeSortedRows.isEmpty {
                     renderPreview(for: row, size: geometry.size)
                     Text("💡 Tip: Click a preview image to open in Preview. Click the path name to open the folder.")
                         .font(.footnote)
@@ -746,7 +746,7 @@ struct MatchedFolderDeletionSheet: View {
             
             // Row index column (narrow)
             TableColumn("#") { row in
-                if let idx = displayedRows.firstIndex(where: { $0.id == row.id }) {
+                if let idx = vm.rowIndexByID[row.id] {
                     Text("\(idx + 1)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -850,9 +850,9 @@ private struct SidebarHoverList: View {
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                         }
-                        if vm.activeLeafFolders.count > 0 || vm.totalImageCount > 0 {
+                        if vm.sortedActiveLeafFolders.count > 0 || vm.totalImageCount > 0 {
                             HStack(spacing: 10) {
-                                Label("\(vm.activeLeafFolders.count)", systemImage: "folder")
+                                Label("\(vm.sortedActiveLeafFolders.count)", systemImage: "folder")
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
                                 Label("\(vm.totalImageCount)", systemImage: "photo")
@@ -863,18 +863,8 @@ private struct SidebarHoverList: View {
                     }
                     .padding(.bottom, 10)
             ) {
-                // Human-friendly sort: first by parent folder name, then by folder name (numeric & case aware)
-                let sortedLeaves = vm.activeLeafFolders.sorted { lhs, rhs in
-                    let lp = lhs.deletingLastPathComponent().lastPathComponent
-                    let ln = lhs.lastPathComponent
-                    let rp = rhs.deletingLastPathComponent().lastPathComponent
-                    let rn = rhs.lastPathComponent
-                    let parentOrder = lp.localizedStandardCompare(rp)
-                    if parentOrder == .orderedSame {
-                        return ln.localizedStandardCompare(rn) == .orderedAscending
-                    }
-                    return parentOrder == .orderedAscending
-                }
+                // Pre-sorted off the main thread by the view model
+                let sortedLeaves = vm.sortedActiveLeafFolders
                 
                 ForEach(Array(sortedLeaves.enumerated()), id: \.offset) { idx, leafURL in
                     let parentName = leafURL.deletingLastPathComponent().lastPathComponent

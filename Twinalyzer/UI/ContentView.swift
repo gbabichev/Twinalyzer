@@ -377,8 +377,9 @@ struct ContentView: View {
             sortOrder = []
             vm.updateDisplayedRows(sortOrder: [])
         }
-        .onChange(of: vm.activeSortedRows) { _, newRows in
-            handleActiveRowsChange(newRows)
+        .onChange(of: vm.tableReloadToken) { _, _ in
+            // Compare a counter instead of diffing the whole row array on the main thread.
+            handleActiveRowsChange(vm.activeSortedRows)
         }
         .onAppear {
             // Initialize display on first load

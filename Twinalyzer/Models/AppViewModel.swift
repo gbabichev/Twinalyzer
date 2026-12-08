@@ -36,8 +36,35 @@ final class AppViewModel: ObservableObject {
     @Published var selectedParentFolders: [URL] = [] {
         didSet { refreshMatchedFolderDeletionOptions() }
     }
-    @Published var excludedLeafFolders: Set<URL> = []
-    @Published var discoveredLeafFolders: [URL] = []
+    @Published var excludedLeafFolders: Set<URL> = [] {
+        didSet { refreshSortedLeafFolders() }
+    }
+    @Published var discoveredLeafFolders: [URL] = [] {
+        didSet { refreshSortedLeafFolders() }
+    }
+    /// Active leaf folders in display order. Sorting uses locale-aware comparisons, so it is
+    /// done off the main thread instead of inside the sidebar's `body`.
+    @Published private(set) var sortedActiveLeafFolders: [URL] = []
+    private var leafSortTask: Task<Void, Never>?
+
+    private func refreshSortedLeafFolders() {
+        leafSortTask?.cancel()
+        let discovered = discoveredLeafFolders
+        let excluded = excludedLeafFolders
+        leafSortTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let sorted = discovered.filter { !excluded.contains($0) }.sorted { lhs, rhs in
+                let lp = lhs.deletingLastPathComponent().lastPathComponent
+                let rp = rhs.deletingLastPathComponent().lastPathComponent
+                let parentOrder = lp.localizedStandardCompare(rp)
+                if parentOrder == .orderedSame {
+                    return lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+                }
+                return parentOrder == .orderedAscending
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.sortedActiveLeafFolders = sorted }
+        }
+    }
     @Published var totalImageCount: Int = 0
     @AppStorage("similarityThreshold") var similarityThreshold: Double = 0.7
     @AppStorage("selectedAnalysisMode") var selectedAnalysisMode: AnalysisMode = .deepFeature
@@ -57,9 +84,25 @@ final class AppViewModel: ObservableObject {
     // MARK: - Table State Management
     @Published var activeSortedRows: [TableRow] = []
     @Published var tableReloadToken: Int = 0  // Force table reload on sort changes
-    private var sortComputeTask: Task<[TableRow], Never>? = nil
+    private var sortComputeTask: Task<SortedSnapshot, Never>? = nil
     private var sortRequestGeneration: UInt64 = 0
-    private var _sortCache: [String: [TableRow]] = [:]  // Cache sorted results
+    private var _sortCache: [String: SortedSnapshot] = [:]  // Cache sorted results
+    /// Row position by id for the current sort, so the table's "#" column is O(1) per cell.
+    @Published private(set) var rowIndexByID: [String: Int] = [:]
+
+    nonisolated struct SortedSnapshot: Sendable {
+        let base: [TableRow]
+        let rows: [TableRow]
+        let indexByID: [String: Int]
+    }
+
+    nonisolated static func buildTableRows(from results: [ImageComparisonResult]) -> [TableRow] {
+        results.flatMap { result in
+            result.similars
+                .filter { $0.path != result.reference }
+                .map { TableRow(reference: result.reference, similar: $0.path, percent: $0.percent) }
+        }
+    }
     
     // MARK: - Static Snapshot (frozen after analysis)
     /// These drive the "Cross-Folder Duplicates" panel and remain static until next analysis
@@ -172,17 +215,7 @@ final class AppViewModel: ObservableObject {
     var tableRows: [TableRow] {
         if let cached = _tableRowsCache { return cached }
         
-        let result = comparisonResults.flatMap { result in
-            result.similars
-                .filter { $0.path != result.reference }
-                .map { similar in
-                    TableRow(
-                        reference: result.reference,
-                        similar: similar.path,
-                        percent: similar.percent
-                    )
-                }
-        }
+        let result = Self.buildTableRows(from: comparisonResults)
         
         _tableRowsCache = result
         return result
@@ -201,24 +234,30 @@ final class AppViewModel: ObservableObject {
 
         // 2) Check cache first for immediate response
         if let cached = _sortCache[cacheKey] {
-            activeSortedRows = cached
+            rowIndexByID = cached.indexByID
+            activeSortedRows = cached.rows
             tableReloadToken &+= 1  // Force table reload
             return
         }
 
-        // 3) Snapshot the base data on main thread (value copy)
-        let baseRows = tableRows
+        // 3) Snapshot inputs on the main thread (cheap value copies). If the row cache was
+        //    invalidated, the rows are rebuilt in the background task rather than on main.
+        let existingBase = _tableRowsCache
+        let resultsSnapshot = comparisonResults
 
-        // 4) Sort off-main-thread to prevent beachballing
-        let sortTask = Task.detached(priority: .userInitiated) {
+        // 4) Build and sort off-main-thread to prevent beachballing
+        let sortTask = Task.detached(priority: .userInitiated) { () -> SortedSnapshot in
+            let base = existingBase ?? Self.buildTableRows(from: resultsSnapshot)
             let sortedRows: [TableRow]
             if sortOrder.isEmpty {
                 // Default sort by similarity (highest first)
-                sortedRows = baseRows.sorted { $0.percent > $1.percent }
+                sortedRows = base.sorted { $0.percent > $1.percent }
             } else {
-                sortedRows = baseRows.sorted(using: sortOrder)
+                sortedRows = base.sorted(using: sortOrder)
             }
-            return sortedRows
+            var index = [String: Int](minimumCapacity: sortedRows.count)
+            for (position, row) in sortedRows.enumerated() { index[row.id] = position }
+            return SortedSnapshot(base: base, rows: sortedRows, indexByID: index)
         }
 
         sortComputeTask = sortTask
@@ -226,18 +265,17 @@ final class AppViewModel: ObservableObject {
         // 5) Update on main thread when complete
         Task { @MainActor [weak self] in
             guard let self = self else { return }
-            let rows = await sortTask.value
+            let snapshot = await sortTask.value
 
             // Ignore stale results from superseded sort requests.
             guard self.sortRequestGeneration == generation else { return }
 
-            // Cache the result for future use
-            self._sortCache[cacheKey] = rows
-            self.activeSortedRows = rows
+            if self._tableRowsCache == nil { self._tableRowsCache = snapshot.base }
+            self._sortCache[cacheKey] = snapshot
+            self.rowIndexByID = snapshot.indexByID
+            self.activeSortedRows = snapshot.rows
             self.tableReloadToken &+= 1  // Force table reload
-            if self.sortRequestGeneration == generation {
-                self.sortComputeTask = nil
-            }
+            self.sortComputeTask = nil
         }
     }
     
@@ -261,6 +299,7 @@ final class AppViewModel: ObservableObject {
         
         // Clear the active sorted rows so they get recomputed
         activeSortedRows = []
+        rowIndexByID = [:]
         tableReloadToken &+= 1  // Force table reload
     }
     
@@ -407,23 +446,32 @@ final class AppViewModel: ObservableObject {
     /// Unified entry point for .onDrop
     @MainActor
     func ingestDroppedURLs(_ urls: [URL]) {
-        let dirs = FileSystemHelpers.filterDirectories(from: urls).map { $0.standardizedFileURL }
-        guard !dirs.isEmpty else { return }
-        
-        var leaves: [URL] = []
-        var parents: [URL] = []
         let ignored = ignoredFolderName.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        for dir in dirs {
-            if directoryContainsImageFiles(dir, ignoredName: ignored) {
-                leaves.append(dir)
-            } else {
-                parents.append(dir)
-            }
+
+        // Classifying folders reads the file system (possibly a network share), so do it
+        // off the main thread.
+        Task { [self] in
+            let (leaves, parents) = await Task.detached(priority: .userInitiated) { () -> ([URL], [URL]) in
+                let dirs = urls.filter { url in
+                    var isDirectory: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+                        && isDirectory.boolValue
+                }.map { $0.standardizedFileURL }
+                var leaves: [URL] = []
+                var parents: [URL] = []
+                for dir in dirs {
+                    if Self.directoryContainsImageFiles(dir, ignoredName: ignored) {
+                        leaves.append(dir)
+                    } else {
+                        parents.append(dir)
+                    }
+                }
+                return (leaves, parents)
+            }.value
+
+            if !leaves.isEmpty { addLeafFolders(leaves) }
+            if !parents.isEmpty { addParentFolders(parents) }
         }
-        
-        if !leaves.isEmpty { addLeafFolders(leaves) }
-        if !parents.isEmpty { addParentFolders(parents) }
     }
     
     /// Adds leaf folders directly
@@ -545,7 +593,7 @@ final class AppViewModel: ObservableObject {
     }
     
     /// Quick heuristic: a directory is a "leaf" if it directly contains image files
-    private func directoryContainsImageFiles(_ directory: URL, ignoredName: String) -> Bool {
+    private nonisolated static func directoryContainsImageFiles(_ directory: URL, ignoredName: String) -> Bool {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: directory,
@@ -998,8 +1046,16 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        // One pass over the rows, instead of one pass per toggled reference.
+        var idsByReference: [String: Set<String>] = [:]
+        if !referencesToToggle.isEmpty {
+            for row in allRows where referencesToToggle.contains(row.reference) {
+                idsByReference[row.reference, default: []].insert(row.id)
+            }
+        }
+
         for refPath in referencesToToggle {
-            let groupedIDs = Set(allRows.lazy.filter { $0.reference == refPath }.map(\.id))
+            let groupedIDs = idsByReference[refPath] ?? []
             guard !groupedIDs.isEmpty else { continue }
 
             // If all variants are already selected, unselect all; otherwise select all.
@@ -1055,21 +1111,12 @@ final class AppViewModel: ObservableObject {
                 discoveredLeafFolders.removeAll { $0.standardizedFileURL == deletedURL }
                 excludedLeafFolders = excludedLeafFolders.filter { $0.standardizedFileURL != deletedURL }
 
-                // Remove all comparison results involving this folder
-                comparisonResults = comparisonResults.compactMap { result in
-                    let refFolder = URL(fileURLWithPath: result.reference).deletingLastPathComponent().path
-                    let similarsInFolder = result.similars.filter { similar in
-                        let simFolder = URL(fileURLWithPath: similar.path).deletingLastPathComponent().path
-                        return simFolder != folderPath
-                    }
-
-                    // Remove the entire result if reference is in deleted folder or no similars remain
-                    if refFolder == folderPath || similarsInFolder.count <= 1 {
-                        return nil
-                    }
-
-                    return ImageComparisonResult(reference: result.reference, similars: similarsInFolder)
-                }
+                // Remove all comparison results involving this folder (off the main thread;
+                // this walks every similar path)
+                let currentResults = comparisonResults
+                comparisonResults = await Task.detached(priority: .userInitiated) {
+                    Self.removingResults(inFolder: folderPath, from: currentResults)
+                }.value
 
                 // Rebuild the table and snapshots
                 invalidateAllCaches()
@@ -1078,6 +1125,25 @@ final class AppViewModel: ObservableObject {
             } catch {
                 print("Failed to move folder to trash: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private nonisolated static func removingResults(
+        inFolder folderPath: String,
+        from results: [ImageComparisonResult]
+    ) -> [ImageComparisonResult] {
+        results.compactMap { result in
+            let refFolder = URL(fileURLWithPath: result.reference).deletingLastPathComponent().path
+            let similarsInFolder = result.similars.filter { similar in
+                let simFolder = URL(fileURLWithPath: similar.path).deletingLastPathComponent().path
+                return simFolder != folderPath
+            }
+
+            // Remove the entire result if reference is in deleted folder or no similars remain
+            if refFolder == folderPath || similarsInFolder.count <= 1 {
+                return nil
+            }
+            return ImageComparisonResult(reference: result.reference, similars: similarsInFolder)
         }
     }
 
@@ -1273,30 +1339,42 @@ final class AppViewModel: ObservableObject {
     // MARK: - CSV Export
     func triggerCSVExport() {
         guard !comparisonResults.isEmpty, !isProcessing else { return }
-        let header = "Reference,Match,Similarity,Cross-Folder,Reference Folder,Match Folder"
-        var lines: [String] = [header]
-        let rows = activeSortedRows.isEmpty ? tableRows.sorted { $0.percent > $1.percent } : activeSortedRows
+        let sortedSnapshot = activeSortedRows.isEmpty ? nil : activeSortedRows
+        let resultsSnapshot = comparisonResults
+
+        // Building the text touches every row, so keep it off the main thread.
+        Task { [self] in
+            let data = await Task.detached(priority: .userInitiated) {
+                let rows = sortedSnapshot
+                    ?? Self.buildTableRows(from: resultsSnapshot).sorted { $0.percent > $1.percent }
+                return Self.makeCSVData(rows: rows)
+            }.value
+            csvDocument = CSVDocument(data: data)
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            exportFilename = "Twinalyzer_Results_\(df.string(from: Date()))"
+            isExportingCSV = true
+        }
+    }
+
+    private nonisolated static func makeCSVData(rows: [TableRow]) -> Data {
+        var lines: [String] = ["Reference,Match,Similarity,Cross-Folder,Reference Folder,Match Folder"]
         lines.reserveCapacity(rows.count + 1)
         for row in rows {
             let referenceFolder = URL(fileURLWithPath: row.reference).deletingLastPathComponent().path
             let matchFolder = URL(fileURLWithPath: row.similar).deletingLastPathComponent().path
             let isCrossFolder = referenceFolder != matchFolder
             let line = [
-                Self.escapeCSVField(row.reference),
-                Self.escapeCSVField(row.similar),
+                escapeCSVField(row.reference),
+                escapeCSVField(row.similar),
                 String(format: "%.1f%%", row.percent * 100),
                 isCrossFolder ? "Yes" : "No",
-                Self.escapeCSVField(referenceFolder),
-                Self.escapeCSVField(matchFolder)
+                escapeCSVField(referenceFolder),
+                escapeCSVField(matchFolder)
             ].joined(separator: ",")
             lines.append(line)
         }
-        let csvText = lines.joined(separator: "\n") + "\n"
-        csvDocument = CSVDocument(data: Data(csvText.utf8))
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        exportFilename = "Twinalyzer_Results_\(df.string(from: Date()))"
-        isExportingCSV = true
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
     
     func handleCSVExportResult(_ result: Result<URL, Error>) {
@@ -1313,7 +1391,7 @@ final class AppViewModel: ObservableObject {
         }
     }
     
-    private static func escapeCSVField(_ field: String) -> String {
+    private nonisolated static func escapeCSVField(_ field: String) -> String {
         if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
             let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
             return "\"\(escaped)\""
