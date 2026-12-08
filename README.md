@@ -65,6 +65,11 @@ open twinalyzer.xcodeproj
 
 ## 📝 Changelog
 
+### 1.5.0
+- Added support for 'known pairs'. If images keep showing up as duplicates, mark them as not a match to prevent them from showing up in future scans. 
+- Improved cache re-use in certain cases to speed up scanning. 
+- Improved edge cases with scans getting stuck after being cancelled. 
+
 ### 1.4.1
 - Ensured duplicate folder deletion properly enables when folders are in the same root folder. 
 - Tweaked deletion to support deleting over a network share.
